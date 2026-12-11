@@ -1,14 +1,17 @@
 from dataclasses import dataclass
 from typing import Optional
+
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
 from tqdm import trange
+
+VALID_METHODS = {"temperature", "top_k", "top_p", "beam_search", "greedy", "pure_sampling"}
+
 
 @dataclass
 class ModelConfig:
-    # model_ids = {"gpt2-large", "Qwen/Qwen2.5-0.5B"}
+    # Evaluated models: "gpt2-large", "Qwen/Qwen3-0.6B-Base"
     model_id: str
-    
+
     use_fast_tokenizer: bool = True
     device_map: str = "auto"
 
@@ -49,25 +52,26 @@ class DecodeConfig:
                 raise ValueError("temperature (t) must be > 0 for sampling")
             logits = logits / t
         if self.method == "top_k":
-            logits = self.__top_k_filter(logits)
+            logits = self._top_k_filter(logits)
         elif self.method == "top_p":
-            logits = self.__top_p_filter(logits)
-        
+            logits = self._top_p_filter(logits)
+
         probs = torch.softmax(logits, dim=-1)                     # [B, V]
         next_ids = torch.multinomial(probs, num_samples=1)        # [B, 1]
         return next_ids
-    
-    def __top_k_filter(self, logits):
+
+    def _top_k_filter(self, logits):
         # logits: [B, V]
         if self.k is None or self.k <= 0:
             return logits
-        values, _ = torch.topk(logits, self.k, dim=-1)   # [B, k]
+        k = min(self.k, logits.size(-1))
+        values, _ = torch.topk(logits, k, dim=-1)   # [B, k]
         cutoff = values[..., -1].unsqueeze(-1)      # [B, 1]
         filtered = logits.clone()
         filtered[filtered < cutoff] = -float("inf")
         return filtered
-    
-    def __top_p_filter(self, logits):
+
+    def _top_p_filter(self, logits):
         # logits: [B, V]
         if self.p is None or self.p >= 1.0:
             return logits
@@ -92,26 +96,30 @@ class DecodeConfig:
     
 
 class LLMEngine:
-    def __init__(self, model_config: ModelConfig):
+    def __init__(self, model_config: ModelConfig, tokenizer=None, model=None):
         self.model_config = model_config
-        self.tokenizer = self._get_tokenizer()
-        self.model = self._get_model(self.tokenizer)
-        
+        self.tokenizer = tokenizer if tokenizer is not None else self._get_tokenizer()
+        self.model = model if model is not None else self._get_model(self.tokenizer)
+
     def _get_tokenizer(self):
+        from transformers import AutoTokenizer
+
         tokenizer = AutoTokenizer.from_pretrained(
-            self.model_config.model_id, 
-            use_fast=self.model_config.use_fast_tokenizer
+            self.model_config.model_id,
+            use_fast=self.model_config.use_fast_tokenizer,
         )
-        
+
         # Ensure pad_token exists for generation (GPT-2 has eos but no pad)
         if tokenizer.pad_token_id is None:
             tokenizer.pad_token = tokenizer.eos_token
-        
+
         # for batching
         tokenizer.padding_side = "left"
         return tokenizer
-                
-    def _get_model(self, tokenizer: AutoTokenizer):            
+
+    def _get_model(self, tokenizer):
+        from transformers import AutoModelForCausalLM
+
         model = AutoModelForCausalLM.from_pretrained(
             self.model_config.model_id,
             device_map=self.model_config.device_map,
@@ -127,25 +135,25 @@ class LLMEngine:
         return model
 
     def generate(self, text_list: list[str], dcfg: DecodeConfig) -> list[str]:
-        if dcfg.method not in {"temperature", "top_k", "top_p", "beam_search", "greedy", "pure_sampling"}:
+        if dcfg.method not in VALID_METHODS:
             raise ValueError(f"Unknown method: {dcfg.method}")
         if dcfg.seed is not None:
             torch.manual_seed(dcfg.seed)
             if torch.cuda.is_available():
                 torch.cuda.manual_seed_all(dcfg.seed)
-        
+
         enc = self.tokenizer(text_list, return_tensors="pt", padding=True)
         device = next(self.model.parameters()).device
         input_ids = enc["input_ids"].to(device)
         attention_mask = enc.get("attention_mask")
         attention_mask = attention_mask.to(device)
-        
+
         eos_id = self.tokenizer.eos_token_id
-        
+
         with torch.inference_mode():
             if dcfg.method in {"beam_search", "greedy"}:
                 if dcfg.method == "beam_search" and dcfg.num_beams < 1:
-                    raise ValueError("num_beams must be >= 2 for beam search")
+                    raise ValueError("num_beams must be >= 1 for beam search")
                 out_ids = self.model.generate(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
@@ -184,9 +192,10 @@ class LLMEngine:
                         dim=1
                     )
                     
-                    finished = finished | (next_ids.squeeze(1) == eos_id)
-                    if torch.all(finished):
-                        break
+                    if eos_id is not None:
+                        finished = finished | (next_ids.squeeze(1) == eos_id)
+                        if torch.all(finished):
+                            break
                     
                     out = self.model(
                         input_ids=next_ids,               # [B, 1]

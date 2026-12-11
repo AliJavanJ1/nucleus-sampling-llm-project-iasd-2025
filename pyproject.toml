@@ -1,7 +1,7 @@
 [project]
-name = "llm-project"
+name = "nucleus-sampling-llm"
 version = "0.1.0"
-description = "Add your description here"
+description = "Empirical study and custom batched KV-cached decoding engine comparing Nucleus (Top-p), Top-k, Temperature, and Beam Search across GPT-2 Large and Qwen3-0.6B-Base."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -18,3 +18,12 @@ dependencies = [
     "tqdm>=4.67.1",
     "transformers>=4.57.3",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
